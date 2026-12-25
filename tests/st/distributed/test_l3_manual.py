@@ -18,7 +18,7 @@ The test exercises the public boundary that PyPTO's own
 ``DistributedCompiledProgram`` relies on:
 
   * :func:`_compile_and_assemble` to obtain a ``ChipCallable`` from an L2 build
-  * ``simpler.worker.Worker(level=3, ...)`` with manual ``register``/``init``/``run``
+  * ``simpler.worker.Worker(WorkerSpec(3, ...), ...)`` with manual ``register``/``init``/``run``
   * ``TaskArgs`` + ``make_tensor_arg`` + ``TensorArgType`` for argument marshalling
   * A Python SubWorker that **closes over host-side state** (``done_flag``) — a
     capability the DSL form (``@pl.function(level=HOST, role=SubWorker)``)
@@ -104,7 +104,10 @@ class TestL3Manual:
             TaskArgs,
             TensorArgType,
         )
-        from simpler.worker import Worker  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+        from simpler.worker import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+            Worker,
+            WorkerSpec,
+        )
         from simpler_setup.torch_interop import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
             make_tensor_arg,
         )
@@ -139,16 +142,13 @@ class TestL3Manual:
         # are registered before ``init()``; the level-3 fork copies the
         # registry to its children.
         w = Worker(
-            level=3,
-            l2_transport="mailbox",
-            device_ids=device_ids[:1],
-            num_sub_workers=1,
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device_ids[0]), WorkerSpec(kind="sub")]),
+            transport="mailbox",
             platform=test_config.platform,
             runtime=runtime_name,
-            chip_bootstrap_configs=None,
         )
         chip_cid = w.register(chip_callable)
-        verify_cid = w.register(verify)
+        verify_cid = w.register(verify, kind="sub")
         w.init()
 
         # 5) Simpler selects the AICPU thread count for the chip dispatch.

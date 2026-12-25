@@ -104,6 +104,7 @@ def test_native_specs_and_rank_order_initialization():
     orch.allocate_domain.side_effect = allocate
     worker._root.submit.side_effect = lambda cb: (cb(orch, None, None), MagicMock())[1]
     domain = allocate_external_domain(worker, [2, 0], specs, "host", (), sources)
+    worker._w.unregister.assert_not_called()
     assert domain.tensor("b").buffer_index == 1
     assert domain.members == (2, 0)
     assert worker._external_domains == {native.ref: domain}
@@ -121,6 +122,27 @@ def test_native_specs_and_rank_order_initialization():
         allocate_external_domain(worker, [2, 0], specs, "host", (), sources)
     assert worker._w.release_buffer.call_count == 2
     assert worker._external_domains == {native.ref: domain}
+
+
+def test_interrupted_creation_fences_run_without_unregistering_shared_root():
+    pytest.importorskip("simpler.comm_domain")
+    worker = MagicMock()
+    worker.dc.device_ids = [0]
+    worker._next_external_domain = 0
+    worker._root.submit.side_effect = KeyboardInterrupt
+    accepted = worker._recover_accepted_native_handle.return_value
+    events = []
+    worker._recover_interrupted_run.side_effect = lambda run: events.append(("settle", run))
+    accepted.result.side_effect = lambda: events.append(("drain", accepted))
+    worker._w.unregister.side_effect = lambda root: events.append(("unregister", root))
+
+    specs = [DomainBufferSpec("x", (1,), DataType.INT32)]
+    with pytest.raises(KeyboardInterrupt):
+        allocate_external_domain(worker, [0], specs, "device", (), None)
+
+    assert events == [("settle", accepted), ("drain", accepted)]
+    worker._w.unregister.assert_not_called()
+    worker._w.release_buffer.assert_called_once()
 
 
 def test_cleanup_debt_keeps_tokens_until_native_free_is_confirmed():

@@ -46,8 +46,10 @@ def fake_worker_cls():
 @pytest.mark.parametrize("enable_sdma", [False, True])
 def test_constructor_omits_worker_sdma_option(fake_worker_cls, enable_sdma):
     with ChipWorker(config=RunConfig(platform="a2a3"), enable_sdma=enable_sdma):
+        spec = fake_worker_cls.call_args.args[0]
+        assert spec.level == 2 and spec.device_id == 0
         fake_worker_cls.assert_called_once_with(
-            level=2, device_id=0, platform="a2a3", runtime="tensormap_and_ringbuffer", disable_pgo=False
+            spec, platform="a2a3", runtime="tensormap_and_ringbuffer", disable_pgo=False
         )
 
 
@@ -57,6 +59,15 @@ def test_disable_pgo_survives_worker_reinitialization(fake_worker_cls, platform)
     worker.close()
     with worker:
         assert [call.kwargs["disable_pgo"] for call in fake_worker_cls.call_args_list] == [True, True]
+        for construction in fake_worker_cls.call_args_list:
+            spec = construction.args[0]
+            assert construction.args == (spec,)
+            assert spec.level == 2 and spec.device_id == 0
+            assert construction.kwargs == {
+                "platform": platform,
+                "runtime": "host_build_graph",
+                "disable_pgo": True,
+            }
 
 
 class TestLevelGuard:
@@ -393,12 +404,9 @@ class TestExecuteOnDeviceReuse:
                 runtime_name="host_build_graph",
                 device_id=0,
             )
-        worker_cls.assert_called_once_with(
-            level=2,
-            device_id=0,
-            platform="a2a3sim",
-            runtime="host_build_graph",
-        )
+        spec = worker_cls.call_args.args[0]
+        assert spec.level == 2 and spec.device_id == 0
+        worker_cls.assert_called_once_with(spec, platform="a2a3sim", runtime="host_build_graph")
         assert one_shot.init.call_count == 1
         assert one_shot.run.call_count == 1
         pack.assert_called_once_with(orch_args, one_shot, ())
@@ -421,12 +429,9 @@ class TestExecuteOnDeviceReuse:
                 enable_sdma=True,
             )
 
-        worker_cls.assert_called_once_with(
-            level=2,
-            device_id=0,
-            platform="a2a3",
-            runtime="tensormap_and_ringbuffer",
-        )
+        spec = worker_cls.call_args.args[0]
+        assert spec.level == 2 and spec.device_id == 0
+        worker_cls.assert_called_once_with(spec, platform="a2a3", runtime="tensormap_and_ringbuffer")
 
     def test_sdma_dispatch_reuses_default_worker(self, fake_simpler_worker):
         from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415

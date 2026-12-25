@@ -243,9 +243,10 @@ class ChipWorker(Worker):
 
     def _new_impl(self) -> Any:
         """Construct a fresh simpler Worker for this immutable binding."""
+        from .task_interface import WorkerSpec  # noqa: PLC0415
+
         impl = _get_simpler_worker_cls()(
-            level=self._level,
-            device_id=self._config.device_id,
+            WorkerSpec(self._level, device_id=self._config.device_id),
             platform=self._config.platform,
             runtime=self._runtime,
             disable_pgo=self._disable_pgo,

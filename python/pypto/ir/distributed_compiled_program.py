@@ -13,7 +13,7 @@ Provides a callable API similar to :class:`CompiledProgram` but executes
 through simpler's distributed runtime (Worker level=3)::
 
     compiled = ir.compile(MyDistributedProgram)
-    compiled(a, b, c)   # executes via simpler Worker(level=3)
+    compiled(a, b, c)   # executes via simpler Worker(WorkerSpec(3))
 """
 
 import hashlib
@@ -131,6 +131,7 @@ class SimplerHostCallable:
         a distinct domain prefix. Omit it for programs without internal domains.
         By default windows keep their contents across Runs. Pass persistent=False
         to release domains at Run completion.
+        Order conflicting accesses to shared windows across all readers and writers.
         """
         from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
             _make_dispatch_orchestration,
@@ -288,7 +289,7 @@ def _distributed_config_from_dict(meta: dict[str, Any], meta_path: Path) -> Dist
 
 
 class DistributedCompiledProgram:
-    """A compiled L3+ distributed program that executes via simpler Worker(level=3).
+    """A compiled L3+ distributed program that executes via simpler Worker(WorkerSpec(3)).
 
     Returned by :func:`ir.compile` when the program contains HOST-level
     or higher hierarchy functions.
@@ -566,7 +567,6 @@ class DistributedCompiledProgram:
                 _load_orch_entry,
                 _load_required_callbacks,
                 _load_sub_worker_fns,
-                _requires_sdma,
             )
 
             host_entry, alloc_intermediates = _load_orch_entry(self.output_dir)
@@ -590,7 +590,7 @@ class DistributedCompiledProgram:
                 sub_workers=sub_workers,
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
-                enable_sdma=_requires_sdma(host_entry, chip_sdma),
+                enable_sdma=chip_sdma or getattr(host_entry, "_requires_sdma", False) is True,
                 _params=tuple(params),
             )
 
@@ -687,7 +687,7 @@ class DistributedCompiledProgram:
         *args: CallArg,
         config: "RunConfig | None" = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
-        """Execute the distributed program via simpler Worker(level=3).
+        """Execute the distributed program via simpler Worker(WorkerSpec(3)).
 
         The optional ``config`` sets the one-shot worker's ring capacities
         (``ring_task_window``, ``ring_heap``, ``ring_dep_pool``) at startup. Its
@@ -779,7 +779,7 @@ class DistributedCompiledProgram:
         """Prepare a reusable L3 execution handle (setup once, dispatch many).
 
         Runs the expensive setup (``_compile_and_assemble``, generated-module
-        loading, simpler ``Worker(level=3)`` construction + registration +
+        loading, simpler ``Worker(WorkerSpec(3))`` construction + registration +
         ``init()``) exactly once and returns a :class:`DistributedWorker` that
         dispatches many times on the held worker. The handle also exposes
         device-memory helpers (``alloc_tensor`` / ``malloc`` / ``copy_to`` /
@@ -789,8 +789,7 @@ class DistributedCompiledProgram:
         Per-call inputs and outputs are reused-in-place **shared-memory** host
         ``torch.Tensor`` buffers (allocated before ``prepare()``) and/or
         worker-resident ``DeviceTensor`` arguments. Non-shared host tensors are
-        rejected as direct dispatch arguments because the forked chip worker
-        cannot see a buffer allocated after the fork. Explicit
+        rejected as direct dispatch arguments on both transports. Explicit
         ``alloc_tensor(init=...)``, ``copy_to`` and ``copy_from`` operations may
         still use ordinary contiguous CPU tensors: the runtime stages them
         through an owned POSIX shared-memory ``Buffer``.
@@ -848,12 +847,14 @@ class DistributedCompiledProgram:
                 shared but not writable, which makes ``copy_from`` into it raise
                 instead of faulting in the forked child.
             startup_timeout_s: Optional positive finite bound, in seconds, for
-                the forked worker hierarchy to report startup readiness. ``None``
+                the worker hierarchy to report startup readiness. ``None``
                 keeps Simpler's default timeout.
             rdma_config: Optional Simpler ``RdmaConfig`` or its field mapping,
                 applied to generated, persistent and external RDMA DEVICE domains.
                 External domains may override it in ``create_comm_domain``.
-            l2_transport: Set to ``"mailbox"`` for applications that require local device pointers.
+            l2_transport: Use ``"mailbox"`` for local device pointers. Supplying callbacks
+                selects mailbox by default to preserve fork-inherited state. Use ``"mpi"``
+                to require Direct MPI and pass callback results through explicit outputs.
 
         Returns:
             A :class:`DistributedWorker`; use it as a context manager or call

@@ -27,15 +27,21 @@ from pypto.runtime import ChipWorker, RegistrationHandle, RunConfig
 
 
 @pytest.fixture
-def fake_simpler_worker():
-    """Patch ``simpler.worker.Worker`` so ChipWorker construction does no I/O."""
+def fake_worker_cls():
+    """Expose the patched Simpler constructor and its WorkerSpec argument."""
     with patch("pypto.runtime.worker._SimplerWorker") as cls:
-        instance = MagicMock()
-        instance.register.side_effect = lambda cc: 100 + id(cc) % 100  # deterministic cid
-        instance.aicpu_dlopen_count = 0
-        instance.host_dlopen_count = 0
-        cls.return_value = instance
-        yield instance
+        yield cls
+
+
+@pytest.fixture
+def fake_simpler_worker(fake_worker_cls):
+    """Patch ``simpler.worker.Worker`` so ChipWorker construction does no I/O."""
+    instance = MagicMock()
+    instance.register.side_effect = lambda cc: 100 + id(cc) % 100  # deterministic cid
+    instance.aicpu_dlopen_count = 0
+    instance.host_dlopen_count = 0
+    fake_worker_cls.return_value = instance
+    yield instance
 
 
 def _fake_compiled(
@@ -334,12 +340,17 @@ def test_host_dlopen_count_passthrough(fake_simpler_worker):
     w.close()
 
 
-def test_hbg_config_leaves_bucket_selection_to_the_orchestration(fake_simpler_worker, monkeypatch):
+def test_hbg_config_leaves_bucket_selection_to_the_orchestration(
+    fake_simpler_worker, fake_worker_cls, monkeypatch
+):
     """Changing scalar arguments needs no HOST access or registration change."""
     from pypto.runtime.runner import _build_call_config  # noqa: PLC0415
 
     # Exercise the real config builder without requiring Simpler in CPU-only CI.
-    fake_task_interface = SimpleNamespace(CallConfig=SimpleNamespace)
+    worker_spec = MagicMock(
+        side_effect=lambda level, *, device_id: SimpleNamespace(level=level, device_id=device_id)
+    )
+    fake_task_interface = SimpleNamespace(CallConfig=SimpleNamespace, WorkerSpec=worker_spec)
     monkeypatch.setitem(sys.modules, "pypto.runtime.task_interface", fake_task_interface)
 
     compiled = _fake_compiled(platform="a5sim", runtime="host_build_graph")
@@ -353,6 +364,12 @@ def test_hbg_config_leaves_bucket_selection_to_the_orchestration(fake_simpler_wo
         worker.run(compiled, 1, 2, 3)
         handle(1, 2, 3, config=RunConfig(calendar_pgo_mode="disabled"))
         handle(2, 2, 3, config=RunConfig(calendar_pgo_mode="graph_only"))
+    worker_spec.assert_called_once_with(2, device_id=0)
+    spec = fake_worker_cls.call_args.args[0]
+    assert vars(spec) == {"level": 2, "device_id": 0}
+    fake_worker_cls.assert_called_once_with(
+        spec, platform="a5sim", runtime="host_build_graph", disable_pgo=False
+    )
     configs = [call.args[2] for call in fake_simpler_worker.run.call_args_list]
     assert [config.calendar_pgo_mode for config in configs] == [0, 2, 1]
     assert all(not hasattr(config, "outer_calendar_hash") for config in configs)

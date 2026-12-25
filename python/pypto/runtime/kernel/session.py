@@ -185,7 +185,12 @@ def require_runtime() -> Any:
             _require_method(owner, method, label)
     if not callable(getattr(interface, "Tensor", None)):
         raise NotImplementedError("Torch kernel runtime requires Tensor views")
-    return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig, RuntimeEnv=interface.RuntimeEnv)
+    return SimpleNamespace(
+        Worker=worker,
+        WorkerSpec=simpler.WorkerSpec,
+        CallConfig=interface.CallConfig,
+        RuntimeEnv=interface.RuntimeEnv,
+    )
 
 
 def make_runtime_env(config: KernelConfig, factory: Any) -> Any:
@@ -206,6 +211,7 @@ def make_call_config(
     output_prefix: str | Path | None = None,
 ) -> Any:
     """Build the per-submission diagnostics and Calendar settings."""
+
     cfg = factory()
     cfg.calendar_pgo_mode = config.calendar_pgo_mode
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
@@ -344,10 +350,9 @@ class _BorrowedWorkerSession:
         if config.workspace_budget_bytes is not None:
             options["workspace_budget_bytes"] = config.workspace_budget_bytes
         self.worker = self._api.Worker(
-            level=2,
+            self._api.WorkerSpec(2, device_id=config.device_id),
             platform=config.platform,
             runtime=config.runtime,
-            device_id=config.device_id,
             collect_across_runs=config.any_dfx_enabled(),
             **options,
         )
