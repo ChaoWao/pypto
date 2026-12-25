@@ -17,7 +17,8 @@ from .buffer import AccessMode, Buffer, BufferLocation
 from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
 from .device_memory import DynamicDeviceMemory, FixedDeviceMemory
-from .task_interface import Tensor
+from .task_interface import CommDomainHandle, Tensor
+from .worker_spec import WorkerSpec as WorkerSpec
 
 class RunHandle:
     """Completion handle returned by ``Worker.submit``."""
@@ -30,7 +31,9 @@ class RunHandle:
     def result(self, timeout: float | None = ...) -> None: ...
 
 class Worker:
-    def __init__(self, level: int, *, disable_pgo: bool = ..., **config: object) -> None: ...
+    @property
+    def live_domains(self) -> dict[str, CommDomainHandle]: ...
+    def __init__(self, spec: WorkerSpec, *, disable_pgo: bool = ..., **config: object) -> None: ...
     def init(
         self,
         runtime_env: RuntimeEnv | None = ...,

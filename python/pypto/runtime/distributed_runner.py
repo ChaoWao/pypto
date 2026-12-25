@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Execute L3 distributed programs via simpler Worker(level=3)."""
+"""Execute L3 distributed programs via simpler Worker(WorkerSpec(3))."""
 
 from __future__ import annotations
 
@@ -158,6 +158,7 @@ class _DispatchFrame:
     keepalive: list[Any] = field(default_factory=list[Any])
     handle: DistributedRunHandle | None = None
     abandoned: bool = False
+    native_resources: Any = None
 
     def clear(self) -> None:
         self.external_domains = ()
@@ -167,6 +168,7 @@ class _DispatchFrame:
         self.handle = None
         self.in_use = False
         self.abandoned = False
+        self.native_resources = None
 
 
 class DistributedRunHandle:
@@ -669,14 +671,8 @@ def _load_orch_entry(output_dir: Path) -> tuple[Any, Any]:
     return entry_fn, partial(_allocate_host_scratch, specs) if specs else None
 
 
-def _requires_sdma(entry_fn: Any, chip_sdma: bool) -> bool:
-    """Combine L2 prefetch and L3 domain requirements before worker startup."""
-    # External windows are bound later and may need an explicit request from the caller.
-    return chip_sdma or getattr(entry_fn, "_requires_sdma", False) is True
-
-
 def _allocate_host_scratch(specs: Any, tensors: dict[str, Any], world_size: int = 1) -> None:
-    """Materialize generated scratch specs before the Worker forks its children."""
+    """Materialize generated scratch specs before the Worker starts its children."""
 
     def allocate(shape: tuple[int, ...], dtype_name: str) -> torch.Tensor:
         dtype = getattr(torch, dtype_name)
@@ -720,18 +716,44 @@ def _load_required_callbacks(output_dir: Path) -> set[str]:
 
 
 def _uses_internal_domains(entry_fn: Any) -> bool:
-    # Generated scopes index local rank contexts. MPI domains instead require
-    # a request opened outside Worker.run() and use member-based addressing.
     return getattr(entry_fn, "_has_internal_domains", False) is True
 
 
-def _default_l3_direct_mpi(platform: str, runtime_name: str, num_sub: int, enable_sdma: bool) -> bool:
+def local_l2_transport() -> str | None:
+    """Use Simpler's local default when MPI is installed, otherwise select mailbox."""
+    if (
+        sys.platform == "linux"
+        and importlib.util.find_spec("mpi4py") is not None
+        and hasattr(importlib.import_module("_task_interface"), "_MpiDirectProgress")
+    ):
+        return None
+    return "mailbox"
+
+
+def _default_l3_direct_mpi(platform: str, runtime_name: str) -> bool:
     return (
         sys.platform == "linux"
         and platform in ("a2a3", "a2a3sim")
-        and runtime_name == "tensormap_and_ringbuffer"
-        and not (num_sub or enable_sdma)
+        and runtime_name
+        in (
+            "tensormap_and_ringbuffer",
+            "host_build_graph",
+        )
     )
+
+
+def _prepared_l2_transport(requested: str | None, *, has_callbacks: bool, inherited: bool) -> str | None:
+    """Choose one transport for every program sharing the prepared worker."""
+    if requested not in (None, "mailbox", "mpi"):
+        raise ValueError(f"l2_transport must be None, 'mailbox' or 'mpi', got {requested!r}")
+    # A supplied callback can write shared state outside its signature.
+    if requested == "mailbox" or (requested is None and has_callbacks):
+        return "mailbox"
+    if inherited:
+        if requested == "mpi":
+            raise ValueError("l2_transport='mpi' does not support inherited_host_tensors")
+        return "mailbox"
+    return requested
 
 
 def _construct_worker(
@@ -739,13 +761,12 @@ def _construct_worker(
     platform: str,
     runtime_name: str,
     num_sub: int,
-    enable_sdma: bool = False,
     startup_timeout_s: float | None = None,
     *,
     disable_pgo: bool = False,
-    use_direct_mpi: bool | None = None,
+    l2_transport: str | None = None,
 ) -> Any:
-    """Construct a simpler ``Worker(level=3)`` from the distributed config."""
+    """Construct a simpler ``Worker(WorkerSpec(3))`` from the distributed config."""
     if startup_timeout_s is not None and (not math.isfinite(startup_timeout_s) or startup_timeout_s <= 0):
         raise ValueError(
             "DistributedWorker startup_timeout_s must be a positive finite number of seconds, "
@@ -754,34 +775,33 @@ def _construct_worker(
 
     from simpler.worker import (  # noqa: PLC0415
         Worker,
+        WorkerSpec,
     )
 
     worker_config: dict[str, Any] = {
-        "level": 3,
-        "device_ids": dc.device_ids,
-        "num_sub_workers": num_sub,
         "platform": platform,
         "runtime": runtime_name,
         "disable_pgo": disable_pgo,
     }
-    # Simpler now derives A5 transfer scheduling from the submitted run. Keep
-    # enable_sdma here only for PyPTO's transport selection above; it is no
-    # longer a Worker construction option.
     if startup_timeout_s is not None:
         worker_config["startup_timeout_s"] = startup_timeout_s
-    if use_direct_mpi is None:
-        use_direct_mpi = _default_l3_direct_mpi(platform, runtime_name, num_sub, enable_sdma)
     # Simpler exposes the transport selector even in mailbox-only builds.
     # The native binding exports its progress engine only when compiled with MPI.
-    has_transport_selector = "device_ips" in inspect.signature(Worker).parameters
-    if has_transport_selector and use_direct_mpi:
-        use_direct_mpi = importlib.util.find_spec("mpi4py") is not None and hasattr(
-            importlib.import_module("_task_interface"), "_MpiDirectProgress"
-        )
-    if has_transport_selector and not use_direct_mpi:
-        worker_config["l2_transport"] = "mailbox"
-    worker = Worker(**worker_config)
-    if has_transport_selector and use_direct_mpi:
+    use_direct_mpi = (
+        l2_transport != "mailbox"
+        and _default_l3_direct_mpi(platform, runtime_name)
+        and local_l2_transport() is None
+    )
+    if l2_transport == "mpi" and not use_direct_mpi:
+        raise ValueError("l2_transport='mpi' requires Linux A2/A3, MPI-enabled Simpler and mpi4py")
+    if l2_transport is not None or not use_direct_mpi:
+        worker_config["transport"] = "mpi" if use_direct_mpi else "mailbox"
+    children = [
+        WorkerSpec(2, device_id=device_id, worker_id=rank) for rank, device_id in enumerate(dc.device_ids)
+    ]
+    children.extend(WorkerSpec(kind="sub", worker_id=i) for i in range(num_sub))
+    worker = Worker(WorkerSpec(3, children=children), **worker_config)
+    if use_direct_mpi:
         setattr(worker, "_pypto_uses_direct_mpi", True)
     return worker
 
@@ -857,7 +877,7 @@ def _register_callables(
     # ``w.register`` returns an opaque ``CallableHandle`` (runtime #891); typed
     # ``Any`` here and threaded straight back into ``submit_sub`` /
     # ``submit_next_level``, which accept the handle.
-    sub_ids: dict[str, Any] = {name: w.register(fn) for name, fn in sub_worker_fns.items()}
+    sub_ids: dict[str, Any] = {name: w.register(fn, kind="sub") for name, fn in sub_worker_fns.items()}
     # A host control tensor can change the schedule within a single Calendar bucket.
     # Only the registration policy needs this metadata. HOST receives ordinary handles.
     if isinstance(chip_callables, _ChipCallables) and chip_callables.uses_calendar:
@@ -1594,7 +1614,7 @@ def _make_dispatch_orchestration(  # noqa: PLR0913 - shared HOST binding and exe
     domain_prefix: str = "",
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
     rdma_config: Any = None,
-) -> Callable[..., None]:
+) -> Callable[[Any, Any, Any], None]:
     """Build one orchestration closure over a handle-owned metadata frame."""
     # ``world_size`` is the only worker-level scalar the entry needs; codegen
     # binds ``pld.system.world_size()`` to this kwarg uniformly across comm
@@ -1669,6 +1689,7 @@ def _submit_dispatch(  # noqa: PLR0913 - shared by prepared and one-shot callers
     device_nums: int,
     keepalive: list[Any],
     *,
+    frame: _DispatchFrame | None = None,
     entry_args: TaskArgs | None = None,
     persistent: bool = False,
     domain_prefix: str = "",
@@ -1723,7 +1744,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     coerced_args: Sequence[torch.Tensor | DeviceTensor | StackedDeviceTensor],
     config: RunConfig | None = None,
 ) -> None:
-    """Execute a distributed compiled program once via simpler Worker(level=3).
+    """Execute a distributed compiled program once via simpler Worker(WorkerSpec(3)).
 
     One-shot path: runs the full setup, dispatches once, then tears the Worker
     down. Scalar parameters are read from zero-dimensional CPU tensors. Tensor
@@ -1779,9 +1800,8 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
     dc = compiled._distributed_config
     output_dir = compiled.output_dir
 
-    chip_callables, runtime_name, chip_sdma = _assemble_chip_callables(compiled)
+    chip_callables, runtime_name, _ = _assemble_chip_callables(compiled)
     entry_fn, alloc_fn = _load_orch_entry(output_dir)
-    enable_sdma = _requires_sdma(entry_fn, chip_sdma)
 
     # The one-shot API uses torch.Tensor for both kinds of arguments. Unbox
     # scalar slots before prebinding turns tensors into Simpler descriptors.
@@ -1834,8 +1854,7 @@ def _execute_distributed(  # pyright: ignore[reportUnusedFunction]
                 compiled.platform,
                 runtime_name,
                 num_sub,
-                enable_sdma=enable_sdma,
-                use_direct_mpi=False if _uses_internal_domains(entry_fn) else None,
+                l2_transport=None,
             )
             sub_ids, chip_cids = _register_callables(w, sub_worker_fns, chip_callables)
             _init_local_worker(w, runtime_env)
@@ -1977,10 +1996,10 @@ class ReadOnlyHostTensor:
 class DistributedWorker(Worker):
     """L3 distributed execution handle: prepare once, dispatch many.
 
-    Holds an initialized simpler ``Worker(level=3)`` plus all setup artifacts
+    Holds an initialized simpler ``Worker(WorkerSpec(3))`` plus all setup artifacts
     (chip callables, host_orch entry, sub-worker fns, comm bootstrap) so the
     expensive setup — ``_compile_and_assemble``, generated-module loading, Worker
-    construction + registration + ``init()`` (fork) — happens exactly once.
+    construction + registration + ``init()`` — happens exactly once.
 
     The optional ``config`` fixes ring capacities at worker initialization
     for all programs. Omit ring settings on later dispatches to inherit them.
@@ -1995,9 +2014,8 @@ class DistributedWorker(Worker):
 
     Per-call IO buffers (inputs **and** outputs) are shared-memory host
     ``torch.Tensor`` objects allocated **before** :meth:`prepare` and reused in
-    place across dispatches — the forked chip worker reads/writes them through
-    the inherited shared mapping, and outputs are read straight back from the
-    tensor (no ``copy_from``). Explicit :meth:`alloc_tensor` /
+    place across dispatches. Read outputs from the tensor after completion
+    without an explicit ``copy_from``. Explicit :meth:`alloc_tensor` /
     :meth:`alloc_stacked_tensor` uploads and copy-backs stage through
     runtime-owned POSIX-shm Buffers, so their CPU-contiguous host endpoints may
     be ordinary tensors created after ``prepare``.
@@ -2009,9 +2027,9 @@ class DistributedWorker(Worker):
     The caller owns the files and must keep them open until initialization completes.
 
     Simpler initializes the device SDMA workspace on owned program workers.
-    For external A2/A3 Host domains that need peer access, pass ``enable_sdma=True``
-    to select mailbox transport and ``workspace_engines=("sdma",)`` when creating
-    the domain. Compiled SDMA requirements also select mailbox transport.
+    For external A2/A3 Host domains that need peer access, set
+    ``workspace_engines=("sdma",)`` when creating the domain. The legacy
+    ``enable_sdma`` argument remains accepted and does not select a transport.
 
     On A5 ``host_build_graph`` (including simulation), ``disable_pgo=True``
     disables Calendar caching and training across the worker. Use ``disable_pgo_for``
@@ -2044,7 +2062,9 @@ class DistributedWorker(Worker):
     binding raises ``ValueError`` at prepare time. A callback may also replace a
     concrete SubWorker's generated body. Each name must be a sub-worker the
     program declares; an unknown name raises ``ValueError``.
-    (``sub_worker_overrides`` is a deprecated alias for ``callbacks``.)
+    Caller-supplied callbacks default to mailbox to preserve inherited state.
+    Select ``l2_transport="mpi"`` for callbacks that return results through
+    explicit outputs. ``sub_worker_overrides`` is a deprecated alias for ``callbacks``.
 
     **Multi-program dispatch.** Pass a sequence of compatible
     :class:`DistributedCompiledProgram` objects (or use
@@ -2095,10 +2115,6 @@ class DistributedWorker(Worker):
     ) -> None:
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
         self._init_runtime_state(persistent=persistent)
-        if l2_transport not in (None, "mailbox"):
-            raise ValueError(
-                f"l2_transport must be None (use the L3 default) or 'mailbox', got {l2_transport!r}"
-            )
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
         disabled_names = _pgo_chip_names(disable_pgo_for)
         self._disable_pgo_for = disabled_names
@@ -2164,10 +2180,9 @@ class DistributedWorker(Worker):
             consumed_sources: set[str] = set()
             for program_index, prog in enumerate(programs):
                 self._check_compatible(prog, primary)
-                chip_callables, prog_runtime, chip_sdma = _assemble_chip_callables(prog)
+                chip_callables, prog_runtime, _chip_sdma = _assemble_chip_callables(prog)
                 runtime_name = self._unify_runtime(runtime_name, prog_runtime)
                 entry_fn, alloc_fn = _load_orch_entry(prog.output_dir)
-                enable_sdma = enable_sdma or _requires_sdma(entry_fn, chip_sdma)
                 source_keys = set(getattr(entry_fn, "_window_source_keys", ()))
                 missing_sources = sorted(source_keys - window_sources.keys())
                 if missing_sources:
@@ -2217,31 +2232,19 @@ class DistributedWorker(Worker):
 
             self._runtime_name = runtime_name
             self._num_sub = num_sub
-            self._enable_sdma = enable_sdma
             self._next_persistent_index = len(programs)
-
-            # Phase 2: one worker for all programs. Register every program's
-            # callables before ``init()`` so the L3 fork inherits the whole
-            # registry via COW; each program keeps its own cids in its state.
-            self._uses_direct_mpi = (
-                l2_transport is None
-                and _default_l3_direct_mpi(primary.platform, runtime_name, num_sub, enable_sdma)
-                and not inherited
-                and not window_sources
-                and not any(
-                    state["window_requirements"] or _uses_internal_domains(state["entry_fn"])
-                    for state in self._states.values()
-                )
-            )
             self._w = _construct_worker(
                 self.dc,
                 primary.platform,
                 runtime_name,
                 num_sub,
-                enable_sdma=enable_sdma,
                 disable_pgo=disable_pgo,
                 startup_timeout_s=startup_timeout_s,
-                use_direct_mpi=self._uses_direct_mpi,
+                l2_transport=_prepared_l2_transport(
+                    l2_transport,
+                    has_callbacks=bool(callbacks),
+                    inherited=bool(inherited),
+                ),
             )
             self._uses_direct_mpi = getattr(self._w, "_pypto_uses_direct_mpi", False) is True
             self._register_and_start_worker(loaded, config, disabled_names)
@@ -2475,7 +2478,7 @@ class DistributedWorker(Worker):
         state: dict[str, Any],
         tensors: dict[str, Any],
         call_config: Any,
-        keepalive: list[Any],
+        frame: _DispatchFrame,
     ) -> Any:
         """Delegate domain allocation and lifetime to the generated HOST entry and Simpler."""
         if self._persistent_error is not None:
@@ -2488,7 +2491,8 @@ class DistributedWorker(Worker):
             state["sub_ids"],
             call_config,
             state["device_nums"],
-            keepalive,
+            frame.keepalive,
+            frame=frame,
             persistent=self._persistent,
             domain_prefix=state["domain_prefix"],
             window_sources=state["window_sources"],
@@ -2527,12 +2531,14 @@ class DistributedWorker(Worker):
         """Install or recover the native handle for one published frame."""
         accepted_before = self._accepted_native_handles()
         try:
-            handle._native_handle = self._submit_prepared_native(state, tensors, call_config, frame.keepalive)
+            handle._native_handle = self._submit_prepared_native(state, tensors, call_config, frame)
+            frame.native_resources = handle._native_handle._resources
         except BaseException as exc:
             if handle._native_handle is None:
                 handle._native_handle = self._recover_accepted_native_handle(accepted_before)
-                if handle._native_handle is not None:
-                    self._recover_interrupted_run(handle._native_handle)
+            if handle._native_handle is not None:
+                frame.native_resources = handle._native_handle._resources
+                self._recover_interrupted_run(handle._native_handle)
             if handle._native_handle is None:
                 if self._persistent and self._persistent_error is None:
                     self._persistent_error = exc
@@ -2743,7 +2749,7 @@ class DistributedWorker(Worker):
     def committed_device_memory(self, worker_id: int = 0) -> int:
         """Total device HBM (bytes) committed by chip *worker_id*'s ``MemoryAllocator``
         (tensors + pooled arenas + runtime buffers). Routes through the underlying
-        simpler ``Worker(level=3)`` facade, which forwards a
+        simpler ``Worker(WorkerSpec(3))`` facade, which forwards a
         ``CTRL_COMMITTED_DEVICE_MEMORY`` query to the forked chip child. Sum across
         ``worker_id``s for a multi-chip total."""
         self._require_open("committed_device_memory")
@@ -2754,7 +2760,7 @@ class DistributedWorker(Worker):
     def device_memory_info(self, worker_id: int = 0) -> tuple[int, int]:
         """Free and total device HBM (bytes) as the driver sees it, for the device
         chip *worker_id* runs on. Routes through the underlying simpler
-        ``Worker(level=3)`` facade, which forwards the query to the forked chip child.
+        ``Worker(WorkerSpec(3))`` facade, which forwards the query to the forked chip child.
 
         This is a device-wide snapshot and answers a different question from
         :meth:`committed_device_memory`, which reports only what this worker's own
@@ -3259,9 +3265,8 @@ class DistributedWorker(Worker):
 
         - a **shared-memory** host ``torch.Tensor`` (call ``.share_memory_()``
           and allocate it **before** :meth:`prepare`, then reuse the same buffer
-          across dispatches, updating its contents in place). The forked chip
-          worker reads/writes it through the inherited shared mapping; read
-          outputs back directly from the tensor — no ``copy_from`` needed.
+          across dispatches, updating its contents in place). After completion, read outputs
+          directly from the tensor without an explicit ``copy_from``.
         - a worker-resident :class:`~pypto.runtime.DeviceTensor` (e.g. a static
           weight from :meth:`alloc_tensor`) or a simpler ``Tensor``.
         - for ``pl.Array[N, pl.Tensor[...]]``, a :class:`StackedDeviceTensor`
@@ -3882,7 +3887,7 @@ class DistributedWorker(Worker):
         try:
             sub_ids: dict[str, Any] = {}
             for name, fn in sub_worker_fns.items():
-                handle = self._w.register(fn)
+                handle = self._w.register(fn, kind="sub")
                 sub_ids[name] = handle
                 registered_handles.append(handle)
             chip_cids = _ChipCallables()
@@ -3924,7 +3929,7 @@ class DistributedWorker(Worker):
             return
 
         self._check_compatible(compiled, self._compiled)
-        chip_callables, prog_runtime, chip_sdma = _assemble_chip_callables(compiled)
+        chip_callables, prog_runtime, _chip_sdma = _assemble_chip_callables(compiled)
         if prog_runtime != self._runtime_name:
             raise ValueError(
                 f"DistributedWorker.register_program requires runtime {self._runtime_name!r}, "
@@ -3932,11 +3937,6 @@ class DistributedWorker(Worker):
             )
 
         entry_fn, alloc_fn = _load_orch_entry(compiled.output_dir)
-        if _requires_sdma(entry_fn, chip_sdma) and not self._enable_sdma:
-            raise ValueError(
-                "DistributedWorker.register_program cannot register a program requiring enable_sdma=True "
-                "on a worker initialized without SDMA"
-            )
 
         bound_sources = self._validate_dynamic_window_sources(entry_fn, window_sources)
         loaded_subs = _load_sub_worker_fns(compiled.output_dir)
@@ -3951,11 +3951,6 @@ class DistributedWorker(Worker):
 
         infos = compiled._get_metadata()[0]
         window_reqs = entry_window_requirements(entry_fn, infos)
-        if self._uses_direct_mpi and (window_reqs or bound_sources or _uses_internal_domains(entry_fn)):
-            raise ValueError(
-                "DistributedWorker initialized in direct MPI mode cannot dynamically register a program "
-                "requiring internal domains or window sources"
-            )
 
         world_size = len(compiled._distributed_config.device_ids)
         base_tensor_frames, base_tensor_layout = self._prepare_dynamic_base_tensors(
@@ -4005,10 +4000,13 @@ class DistributedWorker(Worker):
         """Collect retained internal domains scoped to *state* without touching external ones."""
         pending: list[Any] = list(state.get("pending_domain_releases", ()))
         seen_ids = {id(handle) for handle in pending}
-        domains = getattr(self._w, "live_domains", None)
+        try:
+            domains = self._w.live_domains
+        except AttributeError as exc:
+            raise RuntimeError("Simpler Worker.live_domains must provide a domain mapping") from exc
         if not isinstance(domains, Mapping):
-            domains = getattr(self._w, "_live_domains", None)
-        if not domain_prefix or not isinstance(domains, Mapping):
+            raise TypeError("Simpler Worker.live_domains must provide a domain mapping")
+        if not domain_prefix:
             return pending
         external_natives = {
             id(domain._native)
@@ -4084,9 +4082,7 @@ class DistributedWorker(Worker):
 
         Drains pending dispatches (rejecting concurrent ``close()`` and abandoned
         native frames), releases retained persistent internal ``CommDomain`` handles
-        scoped to this program's non-empty ``domain_prefix`` via ``self._w.live_domains``
-        (falling back to ``self._w._live_domains`` when ``live_domains`` is absent;
-        workers or mocks exposing neither skip prefix lookup here and rely on ``close()``),
+        scoped to this program's non-empty ``domain_prefix`` via ``self._w.live_domains``,
         and unregisters all chip/sub-worker handles from ``self._w``.
 
         On partial failure, unresolved domains and callable handles stay tracked in
@@ -4116,15 +4112,20 @@ class DistributedWorker(Worker):
             if unregister_old and old_compiled is not new_compiled:
                 self._unregister_program_locked(old_compiled)
 
-    def _domain_handles(self, domain: CommDomain) -> list[DistributedRunHandle]:
-        with self._dispatch_cv:
-            handles = [
-                frame.handle
-                for frame in self._dispatch_frames
-                if frame.handle is not None and domain in frame.external_domains
-            ]
-        # A newer run can reuse an earlier slot.
-        return sorted(handles, key=lambda handle: handle._dispatch_id)
+    def _domain_handles(self, domain: CommDomain) -> list[tuple[DistributedRunHandle, bool]]:
+        with self._dispatch_cv, domain._native._run_use_lock:
+            uses = domain._native._run_uses
+            handles: list[tuple[DistributedRunHandle, bool]] = []
+            for frame in self._dispatch_frames:
+                handle = frame.handle
+                if handle is None:
+                    continue
+                resources = frame.native_resources
+                explicit = domain in frame.external_domains
+                retained = resources is not None and uses.get(id(resources)) is resources
+                if explicit or retained:
+                    handles.append((handle, explicit))
+        return sorted(handles, key=lambda use: use[0]._dispatch_id)
 
     def create_comm_domain(
         self,
@@ -4182,30 +4183,40 @@ class DistributedWorker(Worker):
         return first_error
 
     def _release_external_domain(self, domain: CommDomain, *, unwinding: bool = False) -> None:
-        with self._dispatch_submit_mu:
-            if domain._state is DomainState.RELEASED:
-                return
-            domain._state = DomainState.CLOSING
-            # Snapshot fully published handles while closing admission for this
-            # domain. Unrelated submissions can use the other frame while we wait.
-            handles = self._domain_handles(domain)
-
         first_error: BaseException | None = None
-        for handle in handles:
-            error = handle._drain_result(unwinding=unwinding)
-            if error is not None:
-                first_error = self._remember_close_error(first_error, error)
-
-        with self._dispatch_submit_mu:
-            # A concurrent release or close may already have reclaimed the tokens.
-            # A frame with unconfirmed native completion still owns them.
-            if self._external_domains.get(domain.ref) is domain and not self._domain_handles(domain):
-                try:
-                    domain._free()
-                except Exception as exc:  # Preserve the first dispatch failure and allow a release retry.
-                    first_error = self._remember_close_error(first_error, exc)
-                else:
-                    self._external_domains.pop(domain.ref)
+        while True:
+            with self._dispatch_submit_mu:
+                if domain._state is DomainState.RELEASED:
+                    break
+                domain._state = DomainState.CLOSING
+                # Both explicit operands and runtime-only holds retain this backing.
+                # A new Host-only Run can acquire a hold while another waiter drains.
+                uses = self._domain_handles(domain)
+                handles = [handle for handle, _ in uses]
+                if not handles:
+                    try:
+                        domain._free()
+                    except Exception as exc:
+                        first_error = self._remember_close_error(first_error, exc)
+                    else:
+                        self._external_domains.pop(domain.ref, None)
+                    break
+            # Waiting must not prevent unrelated submissions using the other frame.
+            for handle, explicit in uses:
+                error = handle._drain_result(unwinding=unwinding)
+                with self._dispatch_cv:
+                    unfenced = any(
+                        frame.handle is handle and frame.abandoned for frame in self._dispatch_frames
+                    )
+                if error is not None and (explicit or unfenced):
+                    first_error = self._remember_close_error(first_error, error)
+            # An unfenced frame needs a later retry or whole-worker close.
+            with self._dispatch_cv:
+                unsettled = any(frame.handle in handles for frame in self._dispatch_frames)
+            if unsettled:
+                if first_error is not None:
+                    raise first_error
+                raise RuntimeError("communication domain still has an unsettled Run")
         if first_error is not None:
             raise first_error
 

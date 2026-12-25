@@ -10,7 +10,7 @@
 """Execute a generated HOST orchestration with a caller-owned Simpler Worker.
 
 Run with `python examples/runtime/export_host_orchestration.py` on the A3 simulator.
-This example uses mailbox and shared CPU tensors for the generated HOST scratch.
+The A3 Worker uses Direct MPI when available and shared CPU tensors for the generated HOST scratch.
 """
 
 import pypto.language as pl
@@ -18,7 +18,8 @@ import torch
 from pypto.backend import BackendType
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
 from pypto.runtime import ExecutionMode, RunConfig
-from simpler.worker import Worker
+from pypto.runtime.distributed_runner import local_l2_transport
+from simpler.worker import Worker, WorkerSpec
 
 SHAPE = (128, 128)
 
@@ -67,16 +68,20 @@ def main() -> None:
         exported.alloc_intermediates(tensors, world_size=world_size)
 
     worker = Worker(
-        level=3,
+        WorkerSpec(
+            3,
+            children=[
+                *[WorkerSpec(2, device_id=i, worker_id=r) for r, i in enumerate(device_ids)],
+                *[WorkerSpec(kind="sub") for _ in sub_workers],
+            ],
+        ),
         platform="a2a3sim",
         runtime=exported.runtime_name,
-        device_ids=device_ids,
-        num_sub_workers=len(sub_workers),
-        l2_transport="mailbox",
+        transport=local_l2_transport() or "auto",
     )
     try:
         chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
-        subs = {name: worker.register(fn) for name, fn in sub_workers.items()}
+        subs = {name: worker.register(fn, kind="sub") for name, fn in sub_workers.items()}
         worker.init()
         from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
 

@@ -140,7 +140,7 @@ INITIALIZING、READY、FAILED、CLOSING、CLOSED。同配置初始化幂等，�
 初始化前抛出异常。继承的 KERNEL 声明不会被重置。
 
 生命周期 owner thread 在调用公开
-`Worker(level=2).init(runtime_env=..., borrowed_context_generation=...)`、
+`Worker(WorkerSpec(2)).init(runtime_env=..., borrowed_context_generation=...)`、
 `Worker.register(callable)` 和 `Worker.close()` 前绑定借用的 RTS context。
 Simpler 管理 runtime binaries、slot 和 native 清理。注册复用 `CompiledArtifact`
 的公共加载器，校验 KERNEL 能力及 platform/runtime，保存 opaque `CallableHandle`。

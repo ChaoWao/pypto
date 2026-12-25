@@ -314,6 +314,8 @@ def allocate_external_domain(
             domain._creation_run = worker._root.submit(create)
         except BaseException:
             domain._creation_run = worker._recover_accepted_native_handle(before)
+            if domain._creation_run is not None:
+                worker._recover_interrupted_run(domain._creation_run)
             raise
         domain._creation_run.result()
         domain._creation_run = None

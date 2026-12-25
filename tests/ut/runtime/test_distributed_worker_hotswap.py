@@ -63,11 +63,11 @@ class _DummySimplerWorker:
     def init(self, prewarm_config: Any = None, **kwargs: Any) -> None:
         del prewarm_config, kwargs
 
-    def register(self, target: Any, *, disable_pgo: bool = False) -> SimpleNamespace:
+    def register(self, target: Any, *, disable_pgo: bool = False, kind: str | None = None) -> SimpleNamespace:
         self._counter += 1
         if self.fail_on_register_index is not None and self._counter == self.fail_on_register_index:
             raise RuntimeError("simulated chip register failure")
-        handle = SimpleNamespace(id=self._counter, target=target, disable_pgo=disable_pgo)
+        handle = SimpleNamespace(id=self._counter, target=target, disable_pgo=disable_pgo, kind=kind)
         self.registered.append(handle)
         return handle
 
@@ -82,22 +82,6 @@ class _DummySimplerWorker:
 
     def close(self) -> None:
         pass
-
-
-class _LegacySimplerWorker(_DummySimplerWorker):
-    """Test worker simulating an older Simpler release without ``live_domains``."""
-
-    @property
-    def live_domains(self) -> dict[str, _DummyDomainHandle]:  # type: ignore[override]
-        raise AttributeError("live_domains is not supported on legacy worker")
-
-
-class _PinnedSimplerWorker(_LegacySimplerWorker):
-    """Test worker modeling pinned Simpler with ``_live_domains`` dict only."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._live_domains: dict[str, _DummyDomainHandle] = {}
 
 
 def _make_compiled(name: str, *, num_sub_workers: int = 1) -> MagicMock:
@@ -163,7 +147,11 @@ def _wire_mocks(
     ) -> SimpleNamespace:
         del w, tensors, chip_cids, sub_ids, call_config, device_nums, keepalive, kwargs
         entry_fn()
-        return SimpleNamespace(done=True, result=lambda timeout=None: None)
+        return SimpleNamespace(
+            done=True,
+            result=lambda timeout=None: None,
+            _resources=SimpleNamespace(retained_domain_uses={}),
+        )
 
     monkeypatch.setattr(distributed_runner, "_assemble_chip_callables", fake_assemble)
     monkeypatch.setattr(distributed_runner, "_load_orch_entry", fake_load_orch)
@@ -340,84 +328,73 @@ def test_internal_domains_monotonic_prefix_and_live_domains_release(
         dw.close()
 
 
-def test_unregister_tolerates_worker_without_live_domains(
-    monkeypatch: pytest.MonkeyPatch,
+def test_unregister_accepts_empty_public_domain_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    compiled = _make_compiled("program")
+    worker = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        worker,
+        {},
+        {},
+        entry_attrs_map={compiled.output_dir: {"_has_internal_domains": True}},
+    )
+    with DistributedWorker([compiled], persistent=True) as dw:
+        assert worker.live_domains == {}
+        assert dw.unregister_program(compiled)
+        assert compiled not in dw._states
+
+
+@pytest.mark.parametrize("invalid", ["missing", None, []], ids=["missing", "none", "list"])
+def test_unregister_requires_current_public_domain_mapping(monkeypatch: pytest.MonkeyPatch, invalid) -> None:
+    compiled = _make_compiled("program")
+    worker = _DummySimplerWorker()
+    _wire_mocks(
+        monkeypatch,
+        worker,
+        {},
+        {},
+        entry_attrs_map={compiled.output_dir: {"_has_internal_domains": True}},
+    )
+    with DistributedWorker([compiled], persistent=True) as dw:
+
+        def broken_mapping(self):
+            if invalid == "missing":
+                raise AttributeError("missing domain mapping")
+            return invalid
+
+        with monkeypatch.context() as broken:
+            broken.setattr(_DummySimplerWorker, "live_domains", property(broken_mapping))
+            with pytest.raises((RuntimeError, TypeError), match="live_domains.*mapping"):
+                dw.unregister_program(compiled)
+            assert compiled in dw._states
+            assert not worker.unregistered
+        assert dw.unregister_program(compiled)
+        assert compiled not in dw._states
+
+
+@pytest.mark.parametrize("direct_mpi", [False, True], ids=["mailbox", "mpi"])
+@pytest.mark.parametrize("chip_sdma", [False, True], ids=["host-domain", "chip-prefetch"])
+def test_register_program_uses_worker_managed_sdma_workspace(
+    monkeypatch: pytest.MonkeyPatch, direct_mpi: bool, chip_sdma: bool
 ) -> None:
-    p0 = _make_compiled("p0")
-    legacy_w = _LegacySimplerWorker()
+    primary = _make_compiled("primary")
+    needs_sdma = _make_compiled("needs_sdma")
+    primary.platform = needs_sdma.platform = "a2a3"
+    worker = _DummySimplerWorker()
+    monkeypatch.setattr(worker, "_pypto_uses_direct_mpi", direct_mpi, raising=False)
+    attrs = {} if chip_sdma else {"_requires_sdma": True, "_requires_host_domain": True}
     _wire_mocks(
         monkeypatch,
-        legacy_w,
+        worker,
         {},
         {},
-        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
+        entry_attrs_map={needs_sdma.output_dir: attrs},
+        chip_sdma_map={needs_sdma.output_dir: chip_sdma},
     )
-
-    dw = DistributedWorker([p0], persistent=True)
-    try:
-        assert not hasattr(legacy_w, "live_domains")
-        assert not hasattr(legacy_w, "_live_domains")
-        assert dw.unregister_program(p0) is True
-        assert p0 not in dw._states
-    finally:
-        dw.close()
-
-
-def test_unregister_falls_back_to_private_live_domains(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    p0 = _make_compiled("p0")
-    pinned_w = _PinnedSimplerWorker()
-    _wire_mocks(
-        monkeypatch,
-        pinned_w,
-        {},
-        {},
-        entry_attrs_map={p0.output_dir: {"_has_internal_domains": True}},
-    )
-
-    dw = DistributedWorker([p0], persistent=True)
-    try:
-        prefix0 = dw._states[p0]["domain_prefix"]
-        dom = _DummyDomainHandle(f"{prefix0}comm_d0")
-        ext_dom = _DummyDomainHandle("external:0")
-        pinned_w._live_domains = {dom.name: dom, ext_dom.name: ext_dom}
-        assert not hasattr(pinned_w, "live_domains")
-        assert dw.unregister_program(p0) is True
-        assert dom.released is True
-        assert ext_dom.released is False
-        assert p0 not in dw._states
-    finally:
-        dw.close()
-
-
-def test_register_program_host_sdma_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    p0 = _make_compiled("p0")
-    p_host_sdma = _make_compiled("p_host_sdma")
-    dummy_w = _DummySimplerWorker()
-    _wire_mocks(
-        monkeypatch,
-        dummy_w,
-        {},
-        {},
-        entry_attrs_map={p_host_sdma.output_dir: {"_requires_sdma": True}},
-        chip_sdma_map={p_host_sdma.output_dir: False},
-    )
-
-    dw_no_sdma = DistributedWorker([p0], enable_sdma=False)
-    try:
-        with pytest.raises(ValueError, match="enable_sdma=True"):
-            dw_no_sdma.register_program(p_host_sdma)
-        assert p_host_sdma not in dw_no_sdma._states
-    finally:
-        dw_no_sdma.close()
-
-    dw_sdma = DistributedWorker([p0], enable_sdma=True)
-    try:
-        dw_sdma.register_program(p_host_sdma)
-        assert p_host_sdma in dw_sdma._states
-    finally:
-        dw_sdma.close()
+    with DistributedWorker([primary], enable_sdma=False) as dw:
+        assert dw._uses_direct_mpi is direct_mpi
+        dw.register_program(needs_sdma)
+        assert needs_sdma in dw._states
 
 
 def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -452,6 +429,33 @@ def test_register_program_callbacks_validation(monkeypatch: pytest.MonkeyPatch) 
         assert "sampler_cb" in dw._states[p_abstract]["sub_ids"]
     finally:
         dw.close()
+
+
+def test_mpi_registration_supports_window_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary = _make_compiled("primary")
+    first = _make_compiled("first")
+    second = _make_compiled("second")
+    for program in (first, second):
+        program._get_metadata.return_value = ([SimpleNamespace(is_distributed=True)], [], [])
+    worker = _DummySimplerWorker()
+    monkeypatch.setattr(worker, "_pypto_uses_direct_mpi", True, raising=False)
+    windows = {0: (True, (), None)}
+    _wire_mocks(
+        monkeypatch,
+        worker,
+        {},
+        {},
+        entry_attrs_map={
+            first.output_dir: {"_window_requirements": windows},
+            second.output_dir: {"_window_requirements": windows},
+        },
+    )
+    with DistributedWorker([primary]) as dw:
+        dw.register_program(first)
+        assert first in dw._states
+        dw.replace_program(first, second, unregister_old=True)
+        assert first not in dw._states and second in dw._states
+        assert dw.unregister_program(second)
 
 
 def test_register_program_window_sources_snapshot_and_validation(

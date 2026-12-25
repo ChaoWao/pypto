@@ -165,7 +165,8 @@ class TestL3SelfNotifyCreditReset:
     @st.cases(_SELF_NOTIFY_CREDIT_RESET_CASE)
     def test_exported_host_reuses_worker_domain(self, case_run, test_config):
         """A caller-owned Worker retains the self-clearing window until release or close."""
-        from simpler.worker import Worker  # noqa: PLC0415
+        from pypto.runtime.distributed_runner import local_l2_transport  # noqa: PLC0415
+        from simpler.worker import Worker, WorkerSpec  # noqa: PLC0415
 
         compiled = case_run.compiled
         exported = compiled.get_simpler_callable()
@@ -175,22 +176,27 @@ class TestL3SelfNotifyCreditReset:
             exported.alloc_intermediates(tensors, world_size=2)
 
         with Worker(
-            level=3,
+            WorkerSpec(
+                3,
+                children=[
+                    WorkerSpec(2, device_id=i, worker_id=r)
+                    for r, i in enumerate(compiled._distributed_config.device_ids)
+                ],
+            ),
             platform=test_config.platform,
             runtime=exported.runtime_name,
-            device_ids=compiled._distributed_config.device_ids,
-            l2_transport="mailbox",
+            transport=local_l2_transport() or "auto",
         ) as worker:
             chips = {name: worker.register(chip) for name, chip in exported.chip_callables.items()}
             worker.init()
             from pypto.runtime.distributed_runner import bind_host_tensors  # noqa: PLC0415
 
-            bound = bind_host_tensors(worker, tensors)
+            descriptors = bind_host_tensors(worker, tensors)
 
             def dispatch(**options):
                 outputs.fill_(-1)
                 callback = exported.bind(
-                    tensors=bound,
+                    tensors=descriptors,
                     callables=chips,
                     sub_ids={},
                     keepalive=[],

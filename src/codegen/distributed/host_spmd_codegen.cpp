@@ -478,9 +478,9 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
       }
       contexts.push_back(domain);
       if (seen.insert(domain).second) tokens += "(" + domain + ", " + order + "),";
-      body.EmitLine(args + ".add_tensor(window_members(" + domain + ", " + workers + ", " + slot + ", " +
-                    FormatShapeTuple(dist->shape_) + ", DataType." + DataTypeToSimplerEnum(dist->dtype_) +
-                    "), " + tag + ", name=" + name + ")");
+      body.EmitLine(args + ".add_tensor(" + LocalImportName("window_members") + "(" + domain + ", " +
+                    workers + ", " + slot + ", " + FormatShapeTuple(dist->shape_) + ", DataType." +
+                    DataTypeToSimplerEnum(dist->dtype_) + "), " + tag + ", name=" + name + ")");
       continue;
     }
     const auto& binding = tensors.Get(arg);
@@ -517,7 +517,10 @@ void DistributedCodegen::EmitHostSpmd(const ir::CallPtr& call, const ir::Functio
     }
     body.EmitLine(args + ".add_tensor(" + tensor + ", " + tag + ", name=" + name + transfer + fields + ")");
   }
-  if (!tokens.empty()) body.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
+  if (!tokens.empty()) {
+    RecordOrderingTokens(plan.chip->name_, seen.size());
+    body.EmitLine("add_order_tokens(" + args + ", " + workers + ", (" + tokens + "))");
+  }
   scalars.EmitRankValues();
   for (const auto& line : scalar_lines) body.EmitLine(line);
   body.EmitLine("return " + args);

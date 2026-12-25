@@ -137,6 +137,7 @@ def device_runner(monkeypatch):
         ChipCallable=object,
         CoreCallable=object,
         Worker=object,
+        WorkerSpec=lambda level, **options: SimpleNamespace(level=level, **options),
     )
     monkeypatch.setitem(sys.modules, "pypto.runtime.kernel_compiler", fake_kernel_compiler)
     monkeypatch.setitem(sys.modules, "pypto.runtime.task_interface", fake_task_interface)
@@ -611,7 +612,8 @@ def eager_env(monkeypatch):
     class Worker:
         device_location = property(lambda self: self.location)
 
-        def __init__(self, **options):
+        def __init__(self, spec, **options):
+            self.spec = spec
             self.location = object()
             self.imports = {}
             self.options = options
@@ -704,6 +706,7 @@ def eager_env(monkeypatch):
 
     api = SimpleNamespace(
         Worker=Worker,
+        WorkerSpec=lambda level, **options: SimpleNamespace(level=level, **options),
         CallConfig=CallConfig,
         RuntimeEnv=RuntimeEnv,
         RunHandle=RunHandle,

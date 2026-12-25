@@ -36,7 +36,8 @@ def public_runtime(monkeypatch):
     class Worker:
         device_location = object()
 
-        def __init__(self, **kwargs):
+        def __init__(self, spec, **kwargs):
+            self.spec = spec
             self.options = kwargs
             self.runtime_env = None
             events.append(("construct", threading.get_ident(), kwargs))
@@ -102,6 +103,7 @@ def public_runtime(monkeypatch):
 
     api = SimpleNamespace(
         Worker=Worker,
+        WorkerSpec=lambda level, **kw: SimpleNamespace(level=level, **kw),
         CallConfig=CallConfig,
         RuntimeEnv=RuntimeEnv,
         Buffer=Buffer,
@@ -150,11 +152,11 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     target = object()
     handle = adapter.prepare(target)
     assert handle is api.handles[0]
+    assert adapter.worker.spec.level == 2
+    assert adapter.worker.spec.device_id == 3
     assert adapter.worker.options == dict(
-        level=2,
         platform=platform,
         runtime="host_build_graph",
-        device_id=3,
         collect_across_runs=True,
         workspace_budget_bytes=4096,
     )

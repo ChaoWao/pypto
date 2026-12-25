@@ -136,11 +136,11 @@ _L3_DEP_INLINE_CASE = st.case(
 
 @pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
 class TestL3Dependency:
-    """L3 distributed runtime: compile and execute via Worker(level=3)."""
+    """L3 distributed runtime: compile and execute via Worker(WorkerSpec(3))."""
 
     @st.cases(_L3_DEP_CASE)
     def test_execute(self, case_run):
-        """End-to-end: compile + execute via Worker(level=3), verify f = a + b."""
+        """End-to-end: compile + execute via Worker(WorkerSpec(3)), verify f = a + b."""
         case_run.assert_passed()
 
     @pytest.mark.multi_card(2)
